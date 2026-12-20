@@ -26,6 +26,15 @@
     <symbol id="i-screen" viewBox="0 0 24 24"><path d="M21 3H3a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7v2H8v2h8v-2h-2v-2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 14H3V5h18v12z"/></symbol>
     <symbol id="i-full" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2z"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11A2.99 2.99 0 0 0 21 5a3 3 0 0 0-6 0c0 .24.04.47.09.7L8.04 9.81A2.99 2.99 0 0 0 3 12a3 3 0 0 0 5.04 2.19l7.12 4.16c-.05.21-.08.43-.08.65A2.92 2.92 0 1 0 18 16.08z"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><path d="M20 10V8h-4V4h-2v4h-4V4H8v4H4v2h4v4H4v2h4v4h2v-4h4v4h2v-4h4v-2h-4v-4h4zm-6 4h-4v-4h4v4z"/></symbol>
+    <symbol id="i-vol" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></symbol>
+    <symbol id="i-vol-off" viewBox="0 0 24 24"><path d="M16.5 12A4.5 4.5 0 0 0 14 7.97v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><path d="M11 7h2v2h-2zm0 4h2v6h-2zm1-9a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></symbol>
   </svg>
 
   <div class="sv-app">
@@ -47,11 +56,19 @@
 
         <div class="sv-sidebar__group">
           <label class="sv-field">
-            <span class="sv-field__label">IP-адрес</span>
-            <input class="sv-input" type="text" data-sv="ipInput" placeholder="192.168.1.42" spellcheck="false" autocomplete="off" maxlength="64">
+            <span class="sv-field__label">IP-адрес или ссылка</span>
+            <input class="sv-input" type="text" data-sv="ipInput" placeholder="192.168.1.42" spellcheck="false" autocomplete="off" maxlength="300">
           </label>
           <button class="sv-button sv-button_primary sv-button_block" type="button" data-sv="connectBtn">Подключиться</button>
           <div class="sv-sidebar__error" data-sv="connError" role="alert" hidden></div>
+        </div>
+
+        <div class="sv-sidebar__group sv-history" data-sv="history" hidden>
+          <div class="sv-sidebar__head">
+            <span class="sv-field__label">Недавние серверы</span>
+            <button class="sv-icon-button" type="button" data-sv="historyRefresh" aria-label="Проверить серверы" title="Проверить, какие серверы работают"><svg class="sv-icon"><use href="#i-refresh"/></svg></button>
+          </div>
+          <ul class="sv-history__list" data-sv="historyList"></ul>
         </div>
 
         <div class="sv-sidebar__update" data-sv="updateBanner" hidden>
@@ -60,7 +77,10 @@
         </div>
 
         <div class="sv-sidebar__peers">
-          <div class="sv-sidebar__title" data-sv="peersTitle">Участники (0)</div>
+          <div class="sv-sidebar__head">
+            <div class="sv-sidebar__title" data-sv="peersTitle">Участники (0)</div>
+            <button class="sv-icon-button" type="button" data-sv="chanAddBtn" aria-label="Создать канал" title="Создать канал" hidden><svg class="sv-icon"><use href="#i-plus"/></svg></button>
+          </div>
           <ul class="sv-peers" data-sv="peers"></ul>
         </div>
       </aside>
@@ -68,12 +88,10 @@
       <main class="sv-app__content">
         <section class="sv-view" data-sv="chatView">
           <header class="sv-view__head">
-            <h1 class="sv-view__title">Чат звонка</h1>
-            <p class="sv-view__sub">Сообщения и файлы доступны только во время звонка</p>
+            <h1 class="sv-view__title sv-view__title_ellipsis" data-sv="chatTitle">Чат звонка</h1>
+            <p class="sv-view__sub" data-sv="chatSub">Сообщения и файлы доступны только во время звонка</p>
           </header>
-          <div class="sv-messages" data-sv="messages" aria-live="polite">
-            <div class="sv-messages__empty" data-sv="chatEmpty">Здесь появятся сообщения и файлы этого звонка</div>
-          </div>
+          <div class="sv-feeds" data-sv="feeds"></div>
           <form class="sv-composer" data-sv="composer" autocomplete="off">
             <button type="button" class="sv-composer__button" data-sv="attachBtn" aria-label="Отправить файл" title="Отправить файл"><svg class="sv-icon"><use href="#i-clip"/></svg></button>
             <input type="file" data-sv="fileInput" multiple hidden>
@@ -193,7 +211,15 @@
                 <span class="sv-row__label">Пароль</span>
                 <input class="sv-input" type="password" data-sv="passInput" placeholder="Необязательно" autocomplete="off" maxlength="128">
               </label>
-              <p class="sv-settings__note">Пароль общий: им защищается ваш сервер, и он же отправляется при подключении к чужому. Для друзей из интернета откройте на роутере TCP-порт и сообщите им внешний IP.</p>
+              <label class="sv-row sv-row_toggle">
+                <span class="sv-row__label sv-row__label_wide">Проверять сеть перед запуском сервера</span>
+                <span class="sv-toggle"><input class="sv-toggle__input" type="checkbox" data-sv="checkToggle"><span class="sv-toggle__track"></span></span>
+              </label>
+              <label class="sv-row sv-row_toggle">
+                <span class="sv-row__label sv-row__label_wide">Открывать порт на роутере автоматически (UPnP)</span>
+                <span class="sv-toggle"><input class="sv-toggle__input" type="checkbox" data-sv="upnpToggle"><span class="sv-toggle__track"></span></span>
+              </label>
+              <p class="sv-settings__note">Пароль общий: им защищается ваш сервер, и он же отправляется при подключении к чужому. Для друзей из интернета нужен открытый TCP-порт на роутере — проверка перед запуском подскажет, всё ли в порядке. Проброс через UPnP убирается, когда сервер останавливается.</p>
             </section>
 
             <section class="sv-settings__section" data-sv="updateSection">
@@ -248,6 +274,63 @@
       </div>
       <p class="sv-modal__error" data-sv="pickerError" role="alert" hidden></p>
     </div>
+  </div>
+
+  <div class="sv-modal" data-sv="checkModal" hidden>
+    <div class="sv-modal__window sv-modal__window_mid" role="dialog" aria-modal="true" aria-labelledby="sv-check-title">
+      <h2 class="sv-modal__title" id="sv-check-title">Проверка перед запуском сервера</h2>
+      <div class="sv-check" data-sv="checkBody"></div>
+      <label class="sv-check__skip"><input type="checkbox" data-sv="checkSkip"> Не проверять перед запуском</label>
+      <div class="sv-modal__footer">
+        <button class="sv-button sv-button_ghost" type="button" data-sv="checkAgain">Проверить снова</button>
+        <span class="sv-modal__spacer"></span>
+        <button class="sv-button sv-button_ghost" type="button" data-sv="checkCancel">Закрыть</button>
+        <button class="sv-button sv-button_primary" type="button" data-sv="checkStart">Поднять сервер</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="sv-modal" data-sv="linkModal" hidden>
+    <div class="sv-modal__window sv-modal__window_small" role="dialog" aria-modal="true" aria-labelledby="sv-link-title">
+      <h2 class="sv-modal__title" id="sv-link-title">Подключиться по ссылке?</h2>
+      <p class="sv-modal__text" data-sv="linkText"></p>
+      <p class="sv-modal__text sv-modal__text_muted" data-sv="linkNote" hidden></p>
+      <div class="sv-modal__footer">
+        <span class="sv-modal__spacer"></span>
+        <button class="sv-button sv-button_ghost" type="button" data-sv="linkCancel">Отмена</button>
+        <button class="sv-button sv-button_primary" type="button" data-sv="linkGo">Подключиться</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="sv-modal" data-sv="chanModal" hidden>
+    <form class="sv-modal__window sv-modal__window_small" role="dialog" aria-modal="true" aria-labelledby="sv-chan-title" data-sv="chanForm" autocomplete="off">
+      <h2 class="sv-modal__title" id="sv-chan-title">Новый канал</h2>
+      <input class="sv-input" type="text" data-sv="chanName" maxlength="32" placeholder="Название, например «Игра»" aria-label="Название канала">
+      <p class="sv-modal__text sv-modal__text_muted">Голос, чат, файлы и показ экрана в канале слышны и видны только его участникам. Вы сразу перейдёте в новый канал.</p>
+      <div class="sv-modal__footer">
+        <span class="sv-modal__spacer"></span>
+        <button class="sv-button sv-button_ghost" type="button" data-sv="chanCancel">Отмена</button>
+        <button class="sv-button sv-button_primary" type="submit">Создать</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="sv-pop" data-sv="volPop" role="dialog" aria-labelledby="sv-vol-name" hidden>
+    <div class="sv-pop__head">
+      <div class="sv-avatar" data-sv="volAvatar"></div>
+      <span class="sv-pop__name" id="sv-vol-name" data-sv="volName"></span>
+    </div>
+    <div class="sv-pop__row">
+      <svg class="sv-icon sv-icon_small"><use href="#i-vol"/></svg>
+      <input class="sv-range" type="range" min="0" max="300" step="5" data-sv="volRange" aria-label="Громкость участника">
+      <span class="sv-hint sv-hint_num" data-sv="volValue"></span>
+    </div>
+    <div class="sv-pop__actions">
+      <button class="sv-button sv-button_ghost" type="button" data-sv="volMute">Заглушить для меня</button>
+      <button class="sv-button sv-button_ghost" type="button" data-sv="volReset">100%</button>
+    </div>
+    <p class="sv-pop__note">Меняется только у вас. Запоминается по нику.</p>
   </div>
 
   <script src="audio.js"></script>

@@ -27,6 +27,13 @@ contextBridge.exposeInMainWorld('sinvoice', {
 
   linkPreview: (url) => ipcRenderer.invoke('link:preview', url),
   publicIp: () => ipcRenderer.invoke('net:publicIp'),
+  netCheck: (opts) => ipcRenderer.invoke('net:check', opts),
+  pingServers: (list) => ipcRenderer.invoke('net:ping', list),
+  upnpOpen: (port) => ipcRenderer.invoke('net:upnpOpen', port),
+  firewallFix: (port) => ipcRenderer.invoke('net:firewallFix', port),
+  onUpnpStatus: (cb) => on('upnp:status', cb),
+  pendingLink: () => ipcRenderer.invoke('link:pending'),
+  onLink: (cb) => on('link:open', cb),
   appInfo: () => ipcRenderer.invoke('app:info'),
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   installUpdate: () => ipcRenderer.invoke('update:install'),

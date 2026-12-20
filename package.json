@@ -1,7 +1,7 @@
 {
   "name": "sinvoice",
   "productName": "SINVoice",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "SINVoice — голосовой звонок с чатом и передачей файлов по прямому IP",
   "main": "main.js",
   "author": "Дмитрий Собенин (Sinseage)",

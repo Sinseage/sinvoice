@@ -1,5 +1,6 @@
 /**
- * SINVoice — звуковой движок: захват микрофона с шумоподавлением и микширование входящих голосов.
+ * SINVoice — звуковой движок: захват микрофона с шумоподавлением и микширование входящих голосов
+ * с отдельной громкостью для каждого участника.
  *
  * Формат передачи: PCM Int16, моно, 24 кГц, кадры по 20 мс (480 сэмплов).
  *
@@ -46,16 +47,20 @@ registerProcessor('sv-capture', SvCapture);
 `;
 
 /**
- * Код процессора воспроизведения: буфер джиттера на каждого участника и сведение в один канал.
+ * Код процессора воспроизведения: буфер джиттера на каждого участника, своя громкость у каждого
+ * (плавно, без щелчков) и сведение в один канал с мягким ограничителем вместо жёсткого среза.
  */
 const PLAYER_WORKLET = `
 const START = ${FRAME * 3};
 const MAX = ${FRAME * 15};
 const TARGET = ${FRAME * 5};
+const KNEE = 0.8;
 class SvPlayer extends AudioWorkletProcessor {
   constructor() {
     super();
     this.q = new Map();
+    this.gain = new Map();
+    this.cur = new Map();
     this.port.onmessage = (e) => {
       const d = e.data;
       if (d.type === 'frame') {
@@ -73,8 +78,12 @@ class SvPlayer extends AudioWorkletProcessor {
             p.off = 0;
           }
         }
+      } else if (d.type === 'gain') {
+        this.gain.set(d.id, d.gain);
       } else if (d.type === 'remove') {
         this.q.delete(d.id);
+        this.gain.delete(d.id);
+        this.cur.delete(d.id);
       } else if (d.type === 'clear') {
         this.q.clear();
       }
@@ -82,15 +91,20 @@ class SvPlayer extends AudioWorkletProcessor {
   }
   process(_inputs, outputs) {
     const out = outputs[0][0];
-    for (const p of this.q.values()) {
+    const n = out.length;
+    for (const [id, p] of this.q) {
       if (!p.started) {
         if (p.len >= START) p.started = true; else continue;
       }
+      const target = this.gain.has(id) ? this.gain.get(id) : 1;
+      let g = this.cur.has(id) ? this.cur.get(id) : target;
+      const step = (target - g) / n;
+      this.cur.set(id, target);
       let i = 0;
-      while (i < out.length && p.chunks.length) {
+      while (i < n && p.chunks.length) {
         const c = p.chunks[0];
-        const take = Math.min(out.length - i, c.length - p.off);
-        for (let k = 0; k < take; k++) out[i + k] += c[p.off + k];
+        const take = Math.min(n - i, c.length - p.off);
+        for (let k = 0; k < take; k++) { g += step; out[i + k] += c[p.off + k] * g; }
         i += take;
         p.off += take;
         p.len -= take;
@@ -98,8 +112,13 @@ class SvPlayer extends AudioWorkletProcessor {
       }
       if (p.len <= 0) { p.started = false; p.len = 0; }
     }
-    for (let i = 0; i < out.length; i++) {
-      if (out[i] > 1) out[i] = 1; else if (out[i] < -1) out[i] = -1;
+    for (let i = 0; i < n; i++) {
+      const v = out[i];
+      const a = v < 0 ? -v : v;
+      if (a > KNEE) {
+        const s = KNEE + (1 - KNEE) * Math.tanh((a - KNEE) / (1 - KNEE));
+        out[i] = v < 0 ? -s : s;
+      }
     }
     return true;
   }
@@ -134,6 +153,8 @@ class AudioEngine {
     this.opts = {};
     this.outputVolume = 1;
     this.deafened = false;
+    /** @type {Map<number, number>} Громкость участников (0..3) */
+    this.gains = new Map();
   }
 
   /**
@@ -154,6 +175,7 @@ class AudioEngine {
     this.outGain = this.ctx.createGain();
     this.outGain.gain.value = this.deafened ? 0 : this.outputVolume;
     this.player.connect(this.outGain).connect(this.ctx.destination);
+    for (const [id, gain] of this.gains) this.player.port.postMessage({ type: 'gain', id, gain });
 
     this.capture = new AudioWorkletNode(this.ctx, 'sv-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     this.capture.port.onmessage = (e) => this.onFrame(e.data.pcm, e.data.rms);
@@ -259,10 +281,29 @@ class AudioEngine {
   }
 
   /**
+   * Громкость одного участника у себя.
+   * @param {number} id Id участника
+   * @param {number} gain 0 — не слышно, 1 — как есть, до 3
+   */
+  setPeerGain(id, gain) {
+    const g = Math.min(3, Math.max(0, Number(gain) || 0));
+    this.gains.set(id, g);
+    if (this.player) this.player.port.postMessage({ type: 'gain', id, gain: g });
+  }
+
+  /**
+   * Сбрасывает накопленный звук всех участников (например, при переходе в другой канал).
+   */
+  flush() {
+    if (this.player) this.player.port.postMessage({ type: 'clear' });
+  }
+
+  /**
    * Убирает буфер ушедшего участника.
    * @param {number} id Id участника
    */
   removePeer(id) {
+    this.gains.delete(id);
     if (this.player) this.player.port.postMessage({ type: 'remove', id });
   }
 

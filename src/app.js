@@ -1,7 +1,8 @@
 /**
- * SINVoice — логика главного окна: подключение, голос, чат, файлы, настройки.
+ * SINVoice — логика главного окна: подключение, голос, чат, файлы, каналы, громкость участников,
+ * ссылки SINVoice://, проверка сети перед запуском сервера, настройки.
  *
- * Чат и файлы живут только в памяти этого окна и очищаются при выходе из звонка.
+ * Чат и файлы живут только в памяти этого окна и очищаются при выходе из звонка; у каждого канала своя лента.
  *
  * @author Дмитрий Собенин (Sinseage)
  */
@@ -28,6 +29,10 @@
   const T_SCREEN = 3;
   const SCREEN_CODEC_RE = /^(avc1\.[0-9A-Fa-f]{6}|vp8|vp09\.\d{2}\.\d{2}\.\d{2})$/;
   const SCREEN_BUSY_BYTES = 1536 * 1024;
+  const DEFAULT_CHANNEL = 1;
+  const MAX_PEER_VOLUMES = 300;
+  const LINK_SCHEME = 'SINVoice://';
+  const MAX_HISTORY = 8;
 
   const DEFAULTS = {
     nick: '',
@@ -47,6 +52,11 @@
     screenQuality: '1080p30',
     linkPreview: true,
     lastIp: '',
+    history: [],
+    peerVolumes: {},
+    hostChannels: [],
+    checkBeforeHost: true,
+    upnpAuto: false,
   };
 
   /** Сохранённые настройки. */
@@ -84,6 +94,19 @@
     pickedSource: '',
     update: null,
     level: 0,
+    addr: '',
+    isHost: false,
+    hostToken: '',
+    myCh: DEFAULT_CHANNEL,
+    channels: new Map(),
+    feeds: new Map(),
+    volId: 0,
+    linkTarget: null,
+    checkSeq: 0,
+    checkForStart: false,
+    target: null,
+    histStatus: new Map(),
+    pingSeq: 0,
   };
 
   const engine = new window.AudioEngine(onMicFrame);
@@ -130,6 +153,18 @@
     out.outputVolume = Math.min(2, Math.max(0, Number(out.outputVolume)));
     out.port = out.port >= 1024 && out.port <= 65535 ? Math.floor(out.port) : DEFAULT_PORT;
     if (out.ptt && (typeof out.ptt !== 'object' || !Number.isInteger(out.ptt.code))) out.ptt = null;
+    const vols = {};
+    if (out.peerVolumes && typeof out.peerVolumes === 'object' && !Array.isArray(out.peerVolumes)) {
+      for (const [k, v] of Object.entries(out.peerVolumes).slice(0, MAX_PEER_VOLUMES)) {
+        if (v && typeof v === 'object' && Number.isFinite(v.v)) vols[String(k).slice(0, 64)] = { v: Math.min(3, Math.max(0, v.v)), m: !!v.m };
+      }
+    }
+    out.peerVolumes = vols;
+    out.history = (Array.isArray(out.history) ? out.history : [])
+      .filter((h) => h && typeof h.host === 'string' && /^[A-Za-z0-9.:-]{1,253}$/.test(h.host) && Number.isInteger(h.port) && h.port > 0 && h.port <= 65535)
+      .slice(0, MAX_HISTORY)
+      .map((h) => ({ host: h.host, port: h.port, ts: Number(h.ts) || 0 }));
+    out.hostChannels = Array.isArray(out.hostChannels) ? out.hostChannels.filter((x) => typeof x === 'string').slice(0, 19) : [];
     return out;
   }
 
@@ -294,8 +329,69 @@
       muted: !!(p && p.muted),
       deafened: !!(p && p.deafened),
       screen: p && SCREEN_CODEC_RE.test(String(p.screen || '')) ? String(p.screen) : '',
+      ch: (Number(p && p.ch) | 0) || DEFAULT_CHANNEL,
+      host: !!(p && p.host),
       lastAudio: 0,
     };
+  }
+
+  /**
+   * Разбирает ссылку SINVoice://адрес[:порт]; регистр схемы не важен, хвост «/…» отбрасывается.
+   * @param {string} text Ссылка
+   * @returns {{host:string, port:number}|null} Адрес; port 0 — порт по умолчанию
+   */
+  function parseLink(text) {
+    const m = /^sinvoice:\/\/([^/?#\s]+)/i.exec(String(text || '').trim());
+    if (!m) return null;
+    let rest;
+    try { rest = decodeURIComponent(m[1]); } catch (e) { return null; }
+    const v6 = /^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/.exec(rest);
+    const hp = v6 ? null : /^([A-Za-z0-9.-]{1,253})(?::(\d{1,5}))?$/.exec(rest);
+    const found = v6 || hp;
+    if (!found) return null;
+    const host = v6 ? found[1] : found[1].replace(/\.$/, '');
+    const port = Number(found[2] || 0);
+    return host && port <= 65535 ? { host, port } : null;
+  }
+
+  /**
+   * Адрес для показа: IPv6 в скобках, порт только если не стандартный.
+   * @param {string} host Адрес
+   * @param {number} port Порт
+   * @returns {string}
+   */
+  function fmtAddress(host, port) {
+    const h = host.includes(':') ? `[${host}]` : host;
+    return port && port !== DEFAULT_PORT ? `${h}:${port}` : h;
+  }
+
+  /**
+   * Ссылка-приглашение на сервер.
+   * @param {string} host Адрес
+   * @param {number} port Порт
+   * @returns {string}
+   */
+  function makeLink(host, port) {
+    return `${LINK_SCHEME}${fmtAddress(host, port)}`;
+  }
+
+  /**
+   * Копирует текст и на время меняет подпись кнопки.
+   * @param {HTMLButtonElement} btn Кнопка
+   * @param {string} text Что скопировать
+   * @param {string} done Подпись после копирования
+   */
+  async function copyWithFeedback(btn, text, done) {
+    const label = btn.querySelector('span') || btn;
+    const was = label.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      label.textContent = done;
+    } catch (e) {
+      label.textContent = 'Не скопировалось';
+    }
+    clearTimeout(btn.svTimer);
+    btn.svTimer = setTimeout(() => { label.textContent = was; }, 1500);
   }
 
   /**
@@ -313,6 +409,10 @@
    * @returns {{host:string, port:number}|null}
    */
   function parseAddress(text) {
+    if (/^sinvoice:/i.test(text.trim())) {
+      const link = parseLink(text);
+      return link ? { host: link.host, port: link.port || DEFAULT_PORT } : null;
+    }
     const s = text.trim().replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
     if (!s) return null;
     const def = settings.port || DEFAULT_PORT;
@@ -330,10 +430,13 @@
    * Подключается к комнате.
    * @param {string} host Адрес
    * @param {number} port Порт
+   * @param {string} [token] Секрет хоста — только для своего сервера
    */
-  function connect(host, port) {
+  function connect(host, port, token) {
     if (st.ws) return;
     showError('');
+    st.addr = `${host}:${port}`;
+    st.target = { host, port };
     st.connecting = true;
     st.leaving = false;
     renderAll();
@@ -362,6 +465,7 @@
         nick: myNick(),
         avatar: settings.avatar,
         password: settings.password,
+        token: token || '',
         muted: st.muted || st.deafened,
         deafened: st.deafened,
       }));
@@ -372,6 +476,7 @@
     };
     ws.onclose = () => {
       clearTimeout(timeout);
+      if (st.ws && st.ws !== ws) return;
       const wasConnected = st.connected;
       cleanupCall();
       if (!st.leaving) {
@@ -379,6 +484,7 @@
         else if (!$('connError').textContent) showError('Не удалось подключиться');
       }
       if (st.hosting && !st.leaving) stopHosting();
+      pingHistory();
     };
     ws.onerror = () => { /* причину покажет onclose */ };
   }
@@ -417,6 +523,11 @@
     st.incoming.clear();
     st.pendingPreviews.clear();
     st.messagesByMid.clear();
+    st.channels.clear();
+    st.myCh = DEFAULT_CHANNEL;
+    st.isHost = false;
+    st.addr = '';
+    closeVolume();
     clearMessages();
     if (st.view !== 'settings') engine.stop();
     renderAll();
@@ -442,12 +553,32 @@
         st.connected = true;
         st.connecting = false;
         st.myId = m.id;
+        st.isHost = !!m.host;
         st.peers.clear();
-        for (const p of Array.isArray(m.peers) ? m.peers : []) st.peers.set(Number(p.id) | 0, normPeer(p));
+        for (const p of Array.isArray(m.peers) ? m.peers : []) {
+          const peer = normPeer(p);
+          st.peers.set(peer.id, peer);
+          applyVolume(peer);
+        }
+        setChannels(m.channels);
+        st.myCh = st.channels.has(Number(m.ch) | 0) ? Number(m.ch) | 0 : DEFAULT_CHANNEL;
+        showFeed();
         startPing();
+        if (!st.hosting && st.target) {
+          rememberServer(st.target.host, st.target.port);
+          st.histStatus.set(`${st.target.host}:${st.target.port}`, { state: 'on', ms: 0 });
+        }
         if (!engine.running) startAudio();
         addSystem('Вы вошли в звонок');
         renderAll();
+        break;
+      case 'channels':
+        setChannels(m.list);
+        showFeed();
+        renderAll();
+        break;
+      case 'move':
+        onMove(Number(m.id) | 0, Number(m.ch) | 0);
         break;
       case 'error':
         showError(m.text || 'Ошибка сервера');
@@ -456,7 +587,8 @@
       case 'join': {
         const peer = normPeer(m.peer);
         st.peers.set(peer.id, peer);
-        addSystem(`${peer.nick} подключился`);
+        applyVolume(peer);
+        if (peer.ch === st.myCh) addSystem(`${peer.nick} подключился`);
         renderAll();
         break;
       }
@@ -464,7 +596,8 @@
         const p = st.peers.get(m.id);
         st.peers.delete(m.id);
         engine.removePeer(m.id);
-        if (p) addSystem(`${p.nick} вышел`);
+        if (p && p.ch === st.myCh) addSystem(`${p.nick} вышел`);
+        if (st.volId === m.id) closeVolume();
         if (st.watching === m.id) stopWatching();
         for (const [key, f] of st.incoming) {
           if (f.from === m.id && f.state === 'recv') { f.state = 'cancel'; updateFileCard(key); }
@@ -483,6 +616,7 @@
           const n = normPeer(m.peer);
           p.nick = n.nick;
           p.avatar = n.avatar;
+          applyVolume(p);
           renderPeers();
           renderOverlayPeers();
         }
@@ -495,7 +629,8 @@
       case 'chat': {
         const id = Number(m.id) | 0;
         const mid = Number(m.mid) >>> 0;
-        addChat(id, mid, String(m.text == null ? '' : m.text).replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === '\n' ? ch : '')).slice(0, 2000), Number(m.ts) || Date.now());
+        const chId = st.channels.has(Number(m.ch) | 0) ? Number(m.ch) | 0 : st.myCh;
+        addChat(id, mid, String(m.text == null ? '' : m.text).replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === '\n' ? ch : '')).slice(0, 2000), Number(m.ts) || Date.now(), chId);
         if (id === st.myId && st.pendingPreviews.has(m.n)) {
           const url = st.pendingPreviews.get(m.n);
           st.pendingPreviews.delete(m.n);
@@ -530,7 +665,7 @@
           const restart = st.watching === p.id && p.screen !== m.codec;
           p.screen = String(m.codec);
           if (restart) startWatching(p.id);
-          else if (!p.screenAnnounced) addSystem(`${p.nick} показывает экран`);
+          else if (!p.screenAnnounced && p.ch === st.myCh) addSystem(`${p.nick} показывает экран`);
           p.screenAnnounced = true;
           renderPeers();
         }
@@ -591,17 +726,31 @@
   /* ---------- Сервер ---------- */
 
   /**
+   * «Поднять сервер»: сначала проверка сети (если включена), потом запуск.
+   */
+  function requestHosting() {
+    if (settings.checkBeforeHost) openCheck(true);
+    else startHosting();
+  }
+
+  /**
    * Поднимает свой сервер и подключается к нему.
    */
   async function startHosting() {
     showError('');
-    const res = await api.startServer({ port: settings.port, password: settings.password });
+    const res = await api.startServer({
+      port: settings.port,
+      password: settings.password,
+      channels: settings.hostChannels,
+      upnp: settings.upnpAuto,
+    });
     if (!res.ok) {
       showError(res.error || 'Не удалось запустить сервер');
       return;
     }
     st.hosting = true;
     st.hostPort = res.port;
+    st.hostToken = typeof res.token === 'string' ? res.token : '';
     const info = $('hostInfo');
     info.textContent = '';
     const head = el('div', 'sv-sidebar__info-line');
@@ -610,13 +759,22 @@
     info.append(head, pub);
     const addrs = (res.addresses || []).join(', ');
     if (addrs) info.appendChild(el('div', 'sv-sidebar__info-line', `Локальный: ${addrs}`));
+    const upnp = el('div', 'sv-sidebar__info-line');
+    upnp.dataset.sv = 'upnpLine';
+    upnp.hidden = true;
+    const tools = el('div', 'sv-sidebar__info-line');
+    const check = el('button', 'sv-sidebar__link', 'Проверить сеть');
+    check.type = 'button';
+    check.addEventListener('click', () => openCheck(false));
+    tools.appendChild(check);
+    info.append(upnp, tools);
     showPublicIp(pub, res.port);
     renderAll();
-    connect('127.0.0.1', res.port);
+    connect('127.0.0.1', res.port, st.hostToken);
   }
 
   /**
-   * Показывает внешний IP хоста с кнопкой копирования.
+   * Показывает внешний IP хоста: кнопка с адресом копирует его, «Поделиться» — ссылку SINVoice://.
    * @param {HTMLElement} line Строка для вывода
    * @param {number} port Порт сервера
    */
@@ -629,20 +787,496 @@
       line.textContent = 'Внешний IP: не удалось определить';
       return;
     }
-    const address = port === DEFAULT_PORT ? ip : `${ip}:${port}`;
+    const address = fmtAddress(ip, port);
     const btn = el('button', 'sv-sidebar__ip', address);
     btn.type = 'button';
-    btn.title = 'Скопировать адрес для друзей';
-    btn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(address);
-        btn.textContent = 'Скопировано';
-      } catch (e) {
-        btn.textContent = 'Не скопировалось';
+    btn.title = 'Скопировать адрес';
+    btn.addEventListener('click', () => copyWithFeedback(btn, address, 'Скопировано'));
+    const link = makeLink(ip, port);
+    const share = el('button', 'sv-sidebar__share');
+    share.type = 'button';
+    share.title = `Скопировать ссылку ${link} — по ней SINVoice сам подключится к серверу`;
+    share.append(icon('share'), el('span', '', 'Поделиться'));
+    share.addEventListener('click', () => copyWithFeedback(share, link, 'Ссылка скопирована'));
+    line.append(document.createTextNode('Внешний IP:'), btn, share);
+  }
+
+  /**
+   * Итог автоматического проброса порта при запуске сервера.
+   * @param {{ok:boolean, error?:string}} res Результат
+   */
+  function onUpnpStatus(res) {
+    const line = $('upnpLine');
+    if (!line || !st.hosting) return;
+    line.textContent = res && res.ok ? 'Порт открыт на роутере (UPnP)' : `UPnP: ${cleanText(res && res.error, 120) || 'не удалось открыть порт'}`;
+    line.hidden = false;
+  }
+
+  /* ---------- Проверка сети перед запуском ---------- */
+
+  const LEVEL_ICON = { ok: 'check', warn: 'warn', fail: 'x', info: 'info', unknown: 'info' };
+
+  /**
+   * Открывает окно проверки.
+   * @param {boolean} forStart Перед запуском сервера (есть кнопка «Поднять сервер»)
+   */
+  function openCheck(forStart) {
+    st.checkForStart = forStart;
+    $('checkStart').hidden = !forStart;
+    $('checkSkip').parentElement.hidden = !forStart;
+    $('checkSkip').checked = !settings.checkBeforeHost;
+    $('checkModal').hidden = false;
+    (forStart ? $('checkStart') : $('checkCancel')).focus();
+    runCheck();
+  }
+
+  /**
+   * Закрывает окно проверки.
+   */
+  function closeCheck() {
+    st.checkSeq++;
+    $('checkModal').hidden = true;
+    $('checkBody').textContent = '';
+  }
+
+  /**
+   * Запускает проверку и показывает результат.
+   */
+  async function runCheck() {
+    const seq = ++st.checkSeq;
+    const body = $('checkBody');
+    body.textContent = '';
+    body.appendChild(el('div', 'sv-check__loading', 'Проверяю сеть… Это займёт несколько секунд'));
+    $('checkAgain').disabled = true;
+    const port = st.hosting ? st.hostPort : settings.port;
+    let res = null;
+    try { res = await api.netCheck({ port }); } catch (e) { res = null; }
+    if (seq !== st.checkSeq) return;
+    $('checkAgain').disabled = false;
+    renderCheck(res, port);
+  }
+
+  /**
+   * Строка с иконкой уровня.
+   * @param {string} level ok | warn | fail | info | unknown
+   * @param {string} cls Класс строки
+   * @param {string} text Текст
+   * @returns {{root:HTMLElement, text:HTMLElement}}
+   */
+  function levelRow(level, cls, text) {
+    const lv = LEVEL_ICON[level] ? level : 'info';
+    const root = el('div', cls);
+    const t = el('div', 'sv-check__text');
+    t.appendChild(el('span', '', text));
+    root.append(icon(LEVEL_ICON[lv], `sv-level_${lv}`), t);
+    return { root, text: t };
+  }
+
+  /**
+   * Рисует результат проверки.
+   * @param {object|null} res Ответ главного процесса
+   * @param {number} port Порт
+   */
+  function renderCheck(res, port) {
+    const body = $('checkBody');
+    body.textContent = '';
+    if (!res || !Array.isArray(res.items)) {
+      body.appendChild(el('div', 'sv-check__loading', 'Не удалось выполнить проверку'));
+      return;
+    }
+    const verdicts = el('div', 'sv-check__verdicts');
+    for (const v of [res.lan, res.internet]) {
+      if (v) verdicts.appendChild(levelRow(v.level, 'sv-check__verdict', cleanText(v.text, 200)).root);
+    }
+    body.appendChild(verdicts);
+
+    const list = el('ul', 'sv-check__list');
+    const items = [...res.items];
+    if (!settings.password) items.push({ level: 'info', text: 'Пароль комнаты не задан: войти сможет любой, кто знает адрес. Задать пароль можно в настройках.' });
+    for (const item of items) {
+      const row = levelRow(item.level, 'sv-check__item', cleanText(item.text, 600));
+      const li = el('li');
+      li.appendChild(row.root);
+      if (item.action === 'upnp-open') addFix(row.text, 'Открыть порт на роутере', async () => {
+        const out = await api.upnpOpen(port);
+        if (out && out.ok) {
+          settings.upnpAuto = true;
+          saveSettings();
+          return { ok: true, text: 'Порт открыт. Теперь он будет открываться при запуске сервера и закрываться при остановке.' };
+        }
+        return { ok: false, text: (out && out.error) || 'Не удалось открыть порт' };
+      });
+      if (item.action === 'firewall-fix') addFix(row.text, 'Разрешить в брандмауэре', async () => {
+        const out = await api.firewallFix(port);
+        return out && out.ok ? { ok: true, text: 'Готово' } : { ok: false, text: (out && out.error) || 'Не получилось' };
+      });
+      list.appendChild(li);
+    }
+    body.appendChild(list);
+
+    const addresses = (Array.isArray(res.addresses) ? res.addresses : []).filter((a) => a && typeof a.ip === 'string');
+    if (addresses.length) {
+      const box = el('div', 'sv-check__addresses');
+      box.appendChild(el('div', 'sv-sidebar__title', 'Ссылки для друзей'));
+      for (const a of addresses) {
+        const row = el('div', 'sv-check__address');
+        const link = makeLink(a.ip, port);
+        const share = el('button', 'sv-sidebar__share');
+        share.type = 'button';
+        share.append(icon('share'), el('span', '', 'Скопировать'));
+        share.addEventListener('click', () => copyWithFeedback(share, link, 'Скопировано'));
+        row.append(el('span', 'sv-check__address-label', `${cleanText(a.label, 40)}:`), el('span', '', link), share);
+        box.appendChild(row);
       }
-      setTimeout(() => { btn.textContent = address; }, 1500);
+      body.appendChild(box);
+    }
+  }
+
+  /**
+   * Кнопка исправления под пунктом проверки; после успеха проверка повторяется.
+   * @param {HTMLElement} box Куда добавить
+   * @param {string} label Подпись
+   * @param {() => Promise<{ok:boolean, text:string}>} fn Действие
+   */
+  function addFix(box, label, fn) {
+    const btn = el('button', 'sv-button sv-button_primary sv-check__fix', label);
+    btn.type = 'button';
+    const result = el('span', 'sv-check__result');
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      result.textContent = 'Подождите…';
+      let out;
+      try { out = await fn(); } catch (e) { out = { ok: false, text: 'Не получилось' }; }
+      result.textContent = out.text;
+      btn.disabled = false;
+      if (out.ok) setTimeout(() => { if (!$('checkModal').hidden) runCheck(); }, 1200);
     });
-    line.append(document.createTextNode('Внешний IP:'), btn);
+    box.append(btn, result);
+  }
+
+  /* ---------- Недавние серверы ---------- */
+
+  /**
+   * Запоминает сервер, к которому удалось подключиться (свежие — сверху).
+   * @param {string} host Адрес
+   * @param {number} port Порт
+   */
+  function rememberServer(host, port) {
+    if (!/^[A-Za-z0-9.:-]{1,253}$/.test(host)) return;
+    settings.history = [{ host, port, ts: Date.now() },
+      ...settings.history.filter((h) => !(h.host === host && h.port === port))].slice(0, MAX_HISTORY);
+    saveSettings();
+  }
+
+  /**
+   * Проверяет все недавние серверы: зелёный — сервер SINVoice отвечает, красный — нет.
+   */
+  async function pingHistory() {
+    const list = settings.history.map((h) => ({ host: h.host, port: h.port }));
+    if (!list.length) { renderHistory(); return; }
+    const seq = ++st.pingSeq;
+    for (const h of list) st.histStatus.set(`${h.host}:${h.port}`, { state: 'wait', ms: 0 });
+    renderHistory();
+    let res = [];
+    try { res = (await api.pingServers(list)) || []; } catch (e) { res = []; }
+    if (seq !== st.pingSeq) return;
+    list.forEach((h, i) => {
+      const r = res[i];
+      st.histStatus.set(`${h.host}:${h.port}`, r && r.ok ? { state: 'on', ms: Number(r.ms) || 0 } : { state: 'off', ms: 0 });
+    });
+    renderHistory();
+  }
+
+  /**
+   * Список недавних серверов; виден, только когда вы не в звонке и не держите сервер.
+   */
+  function renderHistory() {
+    const box = $('history');
+    const busy = st.connected || st.connecting || st.hosting;
+    box.hidden = busy || !settings.history.length;
+    if (box.hidden) return;
+    const list = $('historyList');
+    list.textContent = '';
+    for (const h of settings.history) {
+      const key = `${h.host}:${h.port}`;
+      const status = st.histStatus.get(key) || { state: 'wait', ms: 0 };
+      const addr = fmtAddress(h.host, h.port);
+      const li = el('li', 'sv-history__row');
+      const btn = el('button', 'sv-history__item');
+      btn.type = 'button';
+      const stateText = status.state === 'on' ? 'работает' : status.state === 'off' ? 'не отвечает' : 'проверяется';
+      const when = h.ts ? new Date(h.ts).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : '';
+      btn.title = `Подключиться к ${addr} — сервер ${stateText}${when ? `\nПоследнее подключение: ${when}` : ''}`;
+      const dot = el('span', `sv-dot sv-dot_${status.state}`);
+      dot.setAttribute('aria-label', stateText);
+      btn.append(dot, el('span', 'sv-history__addr', addr));
+      if (status.state === 'on' && status.ms) btn.appendChild(el('span', 'sv-history__ms', `${status.ms} мс`));
+      btn.addEventListener('click', () => {
+        if (st.connected || st.connecting || st.hosting) return;
+        $('ipInput').value = addr;
+        settings.lastIp = addr;
+        saveSettings();
+        connect(h.host, h.port);
+      });
+      const del = el('button', 'sv-icon-button sv-history__remove');
+      del.type = 'button';
+      del.title = `Убрать ${addr} из списка`;
+      del.setAttribute('aria-label', del.title);
+      del.appendChild(icon('x'));
+      del.addEventListener('click', () => {
+        settings.history = settings.history.filter((x) => x !== h);
+        st.histStatus.delete(key);
+        saveSettings();
+        renderHistory();
+      });
+      li.append(btn, del);
+      list.appendChild(li);
+    }
+  }
+
+  /* ---------- Ссылки SINVoice:// ---------- */
+
+  /**
+   * Спрашивает, подключиться ли по ссылке. Без подтверждения нельзя: ссылку может открыть и чужая страница,
+   * а при подключении серверу уходят ник, аватар и пароль комнаты.
+   * @param {{host:string, port:number}} link Адрес
+   */
+  function askLink(link) {
+    if (!link || typeof link.host !== 'string') return;
+    const host = cleanText(link.host, 253);
+    const port = Number(link.port) > 0 && Number(link.port) <= 65535 ? Number(link.port) : DEFAULT_PORT;
+    if (!host) return;
+    if (st.connected && st.addr === `${host}:${port}`) return;
+    st.linkTarget = { host, port };
+    $('linkText').textContent = `Сервер: ${fmtAddress(host, port)}`;
+    const note = st.hosting ? 'Ваш сервер будет остановлен, а звонок завершён.' : (st.connected || st.connecting) ? 'Текущий звонок будет завершён.' : '';
+    $('linkNote').textContent = note;
+    $('linkNote').hidden = !note;
+    $('linkModal').hidden = false;
+    $('linkGo').focus();
+  }
+
+  /**
+   * Подключается по подтверждённой ссылке.
+   */
+  async function goLink() {
+    const t = st.linkTarget;
+    st.linkTarget = null;
+    $('linkModal').hidden = true;
+    if (!t) return;
+    if (st.connected || st.connecting) disconnect();
+    if (st.hosting) await stopHosting();
+    const text = fmtAddress(t.host, t.port);
+    $('ipInput').value = text;
+    settings.lastIp = text;
+    saveSettings();
+    connect(t.host, t.port);
+  }
+
+  /* ---------- Каналы ---------- */
+
+  /**
+   * Принимает список каналов от сервера.
+   * @param {*} list Каналы
+   */
+  function setChannels(list) {
+    st.channels.clear();
+    for (const c of Array.isArray(list) ? list : []) {
+      const id = Number(c && c.id) | 0;
+      const name = cleanText(c && c.name, 32).trim();
+      if (id > 0 && name) st.channels.set(id, { id, name, owner: Number(c.owner) | 0 });
+    }
+    if (!st.channels.has(DEFAULT_CHANNEL)) st.channels.set(DEFAULT_CHANNEL, { id: DEFAULT_CHANNEL, name: 'Общий', owner: 0 });
+    for (const [id, f] of st.feeds) {
+      if (!st.channels.has(id) && id !== st.myCh) { f.remove(); st.feeds.delete(id); }
+    }
+    if (st.hosting && st.isHost) {
+      settings.hostChannels = sortedChannels().filter((c) => c.id !== DEFAULT_CHANNEL).map((c) => c.name);
+      saveSettings();
+    }
+  }
+
+  /**
+   * Каналы по порядку создания, «Общий» первым.
+   * @returns {{id:number, name:string, owner:number}[]}
+   */
+  function sortedChannels() {
+    return [...st.channels.values()].sort((a, b) => a.id - b.id);
+  }
+
+  /**
+   * Название канала.
+   * @param {number} id Id канала
+   * @returns {string}
+   */
+  function channelName(id) {
+    const c = st.channels.get(id);
+    return c ? c.name : 'Общий';
+  }
+
+  /**
+   * Участник перешёл в другой канал.
+   * @param {number} id Участник
+   * @param {number} ch Канал
+   */
+  function onMove(id, ch) {
+    const p = st.peers.get(id);
+    if (!p || !st.channels.has(ch)) return;
+    const from = p.ch;
+    p.ch = ch;
+    if (id === st.myId) {
+      st.myCh = ch;
+      engine.flush();
+      if (st.watching) {
+        const w = st.peers.get(st.watching);
+        if (!w || w.ch !== ch) stopWatching();
+      }
+      showFeed();
+      addSystem(`Вы в канале «${channelName(ch)}»`);
+    } else {
+      if (ch === st.myCh) addSystem(`${p.nick} зашёл в канал`);
+      else if (from === st.myCh) addSystem(`${p.nick} перешёл в «${channelName(ch)}»`);
+      if (st.watching === id && ch !== st.myCh) stopWatching();
+    }
+    renderAll();
+  }
+
+  /**
+   * Переходит в канал.
+   * @param {number} id Канал
+   */
+  function joinChannel(id) {
+    if (!st.connected || id === st.myCh) return;
+    send({ t: 'channel-join', id });
+  }
+
+  /**
+   * Можно ли мне удалить канал.
+   * @param {{id:number, owner:number}} c Канал
+   * @returns {boolean}
+   */
+  function canDelete(c) {
+    return c.id !== DEFAULT_CHANNEL && (st.isHost || c.owner === st.myId);
+  }
+
+  /**
+   * Удаляет канал (его участники переходят в «Общий»).
+   * @param {{id:number, name:string}} c Канал
+   */
+  function deleteChannel(c) {
+    const inside = [...st.peers.values()].filter((p) => p.ch === c.id).length;
+    const q = inside ? `Удалить канал «${c.name}»? Его участники (${inside}) перейдут в «Общий».` : `Удалить канал «${c.name}»?`;
+    if (window.confirm(q)) send({ t: 'channel-delete', id: c.id });
+  }
+
+  /**
+   * Окно создания канала.
+   */
+  function openChannelModal() {
+    if (!st.connected) return;
+    $('chanName').value = '';
+    $('chanModal').hidden = false;
+    $('chanName').focus();
+  }
+
+  /* ---------- Громкость участников ---------- */
+
+  /**
+   * Ключ участника для сохранённой громкости.
+   * @param {string} nick Ник
+   * @returns {string}
+   */
+  function volKey(nick) {
+    return String(nick || '').toLocaleLowerCase('ru').slice(0, 64);
+  }
+
+  /**
+   * Сохранённая громкость участника.
+   * @param {string} nick Ник
+   * @returns {{v:number, m:boolean}}
+   */
+  function volFor(nick) {
+    const v = settings.peerVolumes[volKey(nick)];
+    return v ? { v: v.v, m: !!v.m } : { v: 1, m: false };
+  }
+
+  /**
+   * Передаёт громкость участника в звуковой движок.
+   * @param {object} p Участник
+   */
+  function applyVolume(p) {
+    if (!p || p.id === st.myId) return;
+    const v = volFor(p.nick);
+    engine.setPeerGain(p.id, v.m ? 0 : v.v);
+  }
+
+  /**
+   * Меняет громкость участника у себя и запоминает её по нику.
+   * @param {object} p Участник
+   * @param {{v:number, m:boolean}} value Громкость и «заглушить для меня»
+   */
+  function setVolume(p, value) {
+    const key = volKey(p.nick);
+    const v = { v: Math.min(3, Math.max(0, value.v)), m: !!value.m };
+    if (v.v === 1 && !v.m) delete settings.peerVolumes[key];
+    else {
+      delete settings.peerVolumes[key];
+      settings.peerVolumes[key] = v;
+      const keys = Object.keys(settings.peerVolumes);
+      if (keys.length > MAX_PEER_VOLUMES) delete settings.peerVolumes[keys[0]];
+    }
+    saveSettings();
+    for (const x of st.peers.values()) if (volKey(x.nick) === key) applyVolume(x);
+    renderVolume();
+    renderPeers();
+  }
+
+  /**
+   * Открывает окошко громкости рядом со строкой участника.
+   * @param {number} id Участник
+   * @param {HTMLElement} row Строка в списке
+   */
+  function openVolume(id, row) {
+    if (st.volId === id) { closeVolume(); return; }
+    st.volId = id;
+    const pop = $('volPop');
+    renderVolume();
+    pop.hidden = false;
+    const r = row.getBoundingClientRect();
+    const h = pop.offsetHeight;
+    const left = Math.min(r.right + 8, window.innerWidth - pop.offsetWidth - 8);
+    const top = Math.max(56, Math.min(r.top - 8, window.innerHeight - h - 8));
+    pop.style.left = `${Math.max(8, left)}px`;
+    pop.style.top = `${top}px`;
+    $('volRange').focus();
+    renderPeers();
+  }
+
+  /**
+   * Закрывает окошко громкости.
+   */
+  function closeVolume() {
+    if (!st.volId) return;
+    st.volId = 0;
+    $('volPop').hidden = true;
+    renderPeers();
+  }
+
+  /**
+   * Обновляет окошко громкости.
+   */
+  function renderVolume() {
+    const p = st.peers.get(st.volId);
+    if (!p) return;
+    const v = volFor(p.nick);
+    fillAvatar($('volAvatar'), p.avatar, p.nick);
+    $('volName').textContent = p.nick;
+    const pct = Math.round(v.v * 100);
+    $('volRange').value = String(pct);
+    $('volValue').textContent = `${pct}%`;
+    const mute = $('volMute');
+    mute.textContent = v.m ? 'Включить звук' : 'Заглушить для меня';
+    mute.classList.toggle('sv-button_on', v.m);
   }
 
   /* ---------- Демонстрация экрана ---------- */
@@ -821,6 +1455,7 @@
    */
   async function stopHosting() {
     st.hosting = false;
+    st.hostToken = '';
     renderAll();
     await api.stopServer();
   }
@@ -905,14 +1540,43 @@
   /* ---------- Чат ---------- */
 
   /**
-   * Очищает ленту.
+   * Лента канала; создаётся при первом обращении.
+   * @param {number} ch Id канала
+   * @returns {HTMLElement}
+   */
+  function feed(ch) {
+    let f = st.feeds.get(ch);
+    if (!f) {
+      f = el('div', 'sv-messages');
+      f.setAttribute('aria-live', 'polite');
+      f.appendChild(makeEmpty());
+      f.hidden = ch !== st.myCh;
+      $('feeds').appendChild(f);
+      st.feeds.set(ch, f);
+    }
+    return f;
+  }
+
+  /**
+   * Показывает ленту текущего канала и обновляет заголовок чата.
+   */
+  function showFeed() {
+    feed(st.myCh);
+    for (const [ch, f] of st.feeds) f.hidden = ch !== st.myCh;
+    const named = st.connected && (st.channels.size > 1 || st.myCh !== DEFAULT_CHANNEL);
+    $('chatTitle').textContent = named ? `Канал «${channelName(st.myCh)}»` : 'Чат звонка';
+    $('chatSub').textContent = named
+      ? 'Сообщения, файлы и голос — только для участников этого канала'
+      : 'Сообщения и файлы доступны только во время звонка';
+  }
+
+  /**
+   * Очищает все ленты.
    */
   function clearMessages() {
-    const box = $('messages');
-    const empty = $('chatEmpty') || makeEmpty();
-    box.textContent = '';
-    empty.hidden = false;
-    box.appendChild(empty);
+    $('feeds').textContent = '';
+    st.feeds.clear();
+    showFeed();
   }
 
   /**
@@ -920,22 +1584,22 @@
    * @returns {HTMLElement}
    */
   function makeEmpty() {
-    const e = el('div', 'sv-messages__empty', 'Здесь появятся сообщения и файлы этого звонка');
-    e.dataset.sv = 'chatEmpty';
-    return e;
+    return el('div', 'sv-messages__empty', 'Здесь появятся сообщения и файлы этого звонка');
   }
 
   /**
    * Добавляет элемент в ленту и прокручивает вниз, если пользователь внизу.
    * @param {HTMLElement} node Элемент
+   * @param {number} [ch] Канал (по умолчанию текущий)
    */
-  function pushMessage(node) {
-    const box = $('messages');
+  function pushMessage(node, ch) {
+    const box = feed(ch || st.myCh);
+    const empty = box.querySelector('.sv-messages__empty');
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-    $('chatEmpty').hidden = true;
+    if (empty) empty.hidden = true;
     box.appendChild(node);
     while (box.children.length > MAX_MESSAGES + 1) {
-      const first = box.children[0] === $('chatEmpty') ? box.children[1] : box.children[0];
+      const first = box.children[0] === empty ? box.children[1] : box.children[0];
       if (first.dataset.mid) st.messagesByMid.delete(Number(first.dataset.mid));
       first.remove();
     }
@@ -945,9 +1609,10 @@
   /**
    * Служебная строка в ленте.
    * @param {string} text Текст
+   * @param {number} [ch] Канал (по умолчанию текущий)
    */
-  function addSystem(text) {
-    pushMessage(el('div', 'sv-message sv-message_system', text));
+  function addSystem(text, ch) {
+    pushMessage(el('div', 'sv-message sv-message_system', text), ch);
   }
 
   /**
@@ -972,10 +1637,12 @@
   /**
    * Текстовое сообщение.
    * @param {number} id Автор
+   * @param {number} mid Id сообщения на сервере
    * @param {string} text Текст
    * @param {number} ts Время
+   * @param {number} ch Канал
    */
-  function addChat(id, mid, text, ts) {
+  function addChat(id, mid, text, ts, ch) {
     const { root, body } = messageShell(id, ts);
     const box = el('div', 'sv-message__text');
     linkify(box, text);
@@ -984,7 +1651,7 @@
       root.dataset.mid = String(mid);
       st.messagesByMid.set(mid, body);
     }
-    pushMessage(root);
+    pushMessage(root, ch);
   }
 
   /**
@@ -999,13 +1666,13 @@
   }
 
   /**
-   * Делит текст на обычные куски и ссылки.
+   * Делит текст на обычные куски и ссылки (http(s) и приглашения SINVoice://).
    * @param {string} text Текст
-   * @returns {{text:string, url?:string}[]}
+   * @returns {{text:string, url?:string, invite?:{host:string, port:number}}[]}
    */
   function splitLinks(text) {
     const out = [];
-    const re = /\bhttps?:\/\/[^\s<>"'«»]+/gi;
+    const re = /\b(?:https?|sinvoice):\/\/[^\s<>"'«»]+/gi;
     let last = 0;
     let m;
     while ((m = re.exec(text))) {
@@ -1014,6 +1681,7 @@
       while (raw.endsWith(')') && (raw.match(/\)/g) || []).length > (raw.match(/\(/g) || []).length) raw = raw.slice(0, -1);
       raw = raw.replace(/[.,;:!?]+$/, '');
       let url = '';
+      const invite = /^sinvoice:/i.test(raw) ? parseLink(raw) : null;
       try {
         const u = new URL(raw);
         if (u.protocol === 'http:' || u.protocol === 'https:') url = u.href;
@@ -1021,7 +1689,7 @@
         url = '';
       }
       if (m.index > last) out.push({ text: text.slice(last, m.index) });
-      out.push(url ? { text: raw, url } : { text: raw });
+      out.push(invite ? { text: raw, invite } : url ? { text: raw, url } : { text: raw });
       last = m.index + raw.length;
       re.lastIndex = last;
     }
@@ -1036,6 +1704,14 @@
    */
   function linkify(box, text) {
     for (const part of splitLinks(text)) {
+      if (part.invite) {
+        const a = el('a', 'sv-message__link', part.text);
+        a.href = '#';
+        a.title = 'Подключиться к этому серверу';
+        a.addEventListener('click', (e) => { e.preventDefault(); askLink(part.invite); });
+        box.appendChild(a);
+        continue;
+      }
       if (!part.url) { box.appendChild(document.createTextNode(part.text)); continue; }
       const a = el('a', 'sv-message__link', part.text);
       a.href = part.url;
@@ -1075,7 +1751,8 @@
     }
     const title = cleanText(p.title, 200);
     if (!url || !title) return;
-    const box = $('messages');
+    const box = body.closest('.sv-messages');
+    if (!box) return;
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     const card = el('a', 'sv-preview');
     card.href = url;
@@ -1367,6 +2044,7 @@
    * Кнопки и поле боковой панели.
    */
   function renderSidebar() {
+    renderHistory();
     const host = $('hostBtn');
     host.textContent = '';
     host.append(icon(st.hosting ? 'stop' : 'plus'), el('span', '', st.hosting ? 'Остановить сервер' : 'Поднять сервер'));
@@ -1384,45 +2062,95 @@
   }
 
   /**
-   * Список участников.
+   * Каналы и участники в них. Без подключения — пустой список.
    */
   function renderPeers() {
     const list = $('peers');
     list.textContent = '';
     const peers = sortedPeers();
     $('peersTitle').textContent = `Участники (${peers.length})`;
-    for (const p of peers) {
-      const li = el('li', 'sv-peer');
-      li.dataset.id = String(p.id);
-      if (p.id === st.myId) li.classList.add('sv-peer_me');
-      const av = el('div', 'sv-avatar');
-      fillAvatar(av, p.avatar, p.nick);
-      const name = el('span', 'sv-peer__name', p.nick);
-      const icons = el('span', 'sv-peer__icons');
-      const muted = p.id === st.myId ? (st.muted || st.deafened) : p.muted;
-      const deaf = p.id === st.myId ? st.deafened : p.deafened;
-      if (deaf) icons.appendChild(icon('head-off', 'off'));
-      icons.appendChild(muted ? icon('mic-off', 'off') : icon('mic'));
-      if (p.id === st.myId && st.sharing) {
-        icons.appendChild(icon('screen', 'sv-peer__live'));
-      } else if (p.id !== st.myId && p.screen) {
-        const watch = el('button', 'sv-peer__watch');
-        watch.type = 'button';
-        watch.title = st.watching === p.id ? 'Открыть экран' : `Смотреть экран: ${p.nick}`;
-        watch.setAttribute('aria-label', watch.title);
-        watch.append(icon('screen'), document.createTextNode(st.watching === p.id ? 'Открыт' : 'Смотреть'));
-        watch.addEventListener('click', () => {
-          if (st.watching === p.id) setView('screen'); else startWatching(p.id);
-        });
-        icons.appendChild(watch);
+    $('chanAddBtn').hidden = !st.connected;
+    st.lastSpeaking = '';
+    if (!st.connected) return;
+    for (const c of sortedChannels()) {
+      const members = peers.filter((p) => p.ch === c.id);
+      const li = el('li', c.id === st.myCh ? 'sv-channel sv-channel_current' : 'sv-channel');
+      const head = el('div', 'sv-channel__head');
+      const join = el('button', 'sv-channel__join');
+      join.type = 'button';
+      join.title = c.id === st.myCh ? 'Вы в этом канале' : `Перейти в «${c.name}»`;
+      join.append(icon('hash'), el('span', 'sv-channel__name', c.name), el('span', 'sv-channel__count', String(members.length)));
+      join.addEventListener('click', () => joinChannel(c.id));
+      head.appendChild(join);
+      if (canDelete(c)) {
+        const del = el('button', 'sv-icon-button sv-channel__delete');
+        del.type = 'button';
+        del.title = `Удалить канал «${c.name}»`;
+        del.setAttribute('aria-label', del.title);
+        del.appendChild(icon('trash'));
+        del.addEventListener('click', () => deleteChannel(c));
+        head.appendChild(del);
       }
-      const eq = el('span', 'sv-peer__eq');
-      for (let i = 0; i < 4; i++) eq.appendChild(el('i', 'sv-peer__eq-bar'));
-      icons.appendChild(eq);
-      li.append(av, name, icons);
+      li.appendChild(head);
+      if (members.length) {
+        const ul = el('ul', 'sv-channel__peers');
+        for (const p of members) ul.appendChild(peerRow(p));
+        li.appendChild(ul);
+      }
       list.appendChild(li);
     }
-    st.lastSpeaking = '';
+  }
+
+  /**
+   * Строка участника: аватар, ник, значки; щелчок по чужой строке открывает громкость.
+   * @param {object} p Участник
+   * @returns {HTMLElement}
+   */
+  function peerRow(p) {
+    const me = p.id === st.myId;
+    const li = el('li', 'sv-peer');
+    li.dataset.id = String(p.id);
+    if (me) li.classList.add('sv-peer_me');
+    const av = el('div', 'sv-avatar');
+    fillAvatar(av, p.avatar, p.nick);
+    const name = el('span', 'sv-peer__name', p.nick);
+    const icons = el('span', 'sv-peer__icons');
+    if (!me) {
+      li.classList.add('sv-peer_clickable');
+      if (st.volId === p.id) li.classList.add('sv-peer_selected');
+      li.tabIndex = 0;
+      li.setAttribute('role', 'button');
+      li.title = `Громкость: ${p.nick}`;
+      li.addEventListener('click', (e) => { if (!e.target.closest('.sv-peer__watch')) openVolume(p.id, li); });
+      li.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === li) { e.preventDefault(); openVolume(p.id, li); }
+      });
+      const v = volFor(p.nick);
+      if (v.m) icons.appendChild(icon('vol-off', 'sv-peer__vol-off'));
+      else if (v.v !== 1) icons.appendChild(el('span', 'sv-peer__vol', `${Math.round(v.v * 100)}%`));
+    }
+    const muted = me ? (st.muted || st.deafened) : p.muted;
+    const deaf = me ? st.deafened : p.deafened;
+    if (deaf) icons.appendChild(icon('head-off', 'off'));
+    icons.appendChild(muted ? icon('mic-off', 'off') : icon('mic'));
+    if (me && st.sharing) {
+      icons.appendChild(icon('screen', 'sv-peer__live'));
+    } else if (!me && p.screen && p.ch === st.myCh) {
+      const watch = el('button', 'sv-peer__watch');
+      watch.type = 'button';
+      watch.title = st.watching === p.id ? 'Открыть экран' : `Смотреть экран: ${p.nick}`;
+      watch.setAttribute('aria-label', watch.title);
+      watch.append(icon('screen'), document.createTextNode(st.watching === p.id ? 'Открыт' : 'Смотреть'));
+      watch.addEventListener('click', () => {
+        if (st.watching === p.id) setView('screen'); else startWatching(p.id);
+      });
+      icons.appendChild(watch);
+    }
+    const eq = el('span', 'sv-peer__eq');
+    for (let i = 0; i < 4; i++) eq.appendChild(el('i', 'sv-peer__eq-bar'));
+    icons.appendChild(eq);
+    li.append(av, name, icons);
+    return li;
   }
 
   /**
@@ -1443,7 +2171,10 @@
     if (st.connecting) text = 'Подключение…';
     if (st.connected) {
       const n = st.peers.size;
-      text = `Звонок • ${n} ${plural(n, ['участник', 'участника', 'участников'])}`;
+      const here = [...st.peers.values()].filter((p) => p.ch === st.myCh).length;
+      text = st.channels.size > 1
+        ? `«${channelName(st.myCh)}» • ${here} из ${n}`
+        : `Звонок • ${n} ${plural(n, ['участник', 'участника', 'участников'])}`;
       if (st.rtt >= 0) {
         level = st.rtt < 80 ? 4 : st.rtt < 150 ? 3 : st.rtt < 300 ? 2 : 1;
         sig.title = `Задержка ${st.rtt} мс`;
@@ -1500,13 +2231,13 @@
     const now = performance.now();
     const ids = [];
     for (const p of st.peers.values()) {
-      const speaking = p.id === st.myId ? st.transmitting : (now - p.lastAudio < SPEAK_HOLD_MS && !st.deafened);
+      const speaking = p.id === st.myId ? st.transmitting : (p.ch === st.myCh && now - p.lastAudio < SPEAK_HOLD_MS && !st.deafened);
       if (speaking) ids.push(p.id);
     }
     const sig = ids.join(',');
     if (sig !== st.lastSpeaking) {
       st.lastSpeaking = sig;
-      for (const li of $('peers').children) {
+      for (const li of $('peers').querySelectorAll('.sv-peer')) {
         li.classList.toggle('sv-peer_speaking', ids.includes(Number(li.dataset.id)));
       }
       api.overlaySpeaking(ids);
@@ -1523,7 +2254,7 @@
   function renderOverlayPeers() {
     const data = {
       visible: settings.overlay && st.connected,
-      peers: sortedPeers().map((p) => ({
+      peers: sortedPeers().filter((p) => p.ch === st.myCh).map((p) => ({
         id: p.id,
         nick: p.nick,
         avatar: p.avatar,
@@ -1615,6 +2346,8 @@
     $('outVolValue').textContent = `${Math.round(settings.outputVolume * 100)}%`;
     $('portInput').value = String(settings.port);
     $('passInput').value = settings.password;
+    $('checkToggle').checked = settings.checkBeforeHost;
+    $('upnpToggle').checked = settings.upnpAuto;
     renderPttKey();
     renderModeBoxes();
   }
@@ -1693,7 +2426,7 @@
         disconnect();
         await stopHosting();
       } else {
-        await startHosting();
+        requestHosting();
       }
     });
 
@@ -1765,7 +2498,7 @@
     });
     document.addEventListener('dragover', (e) => e.preventDefault());
     document.addEventListener('drop', (e) => e.preventDefault());
-    const msgBox = $('messages');
+    const msgBox = $('feeds');
     msgBox.addEventListener('dragover', (e) => { if (st.connected) e.preventDefault(); });
     msgBox.addEventListener('drop', (e) => {
       e.preventDefault();
@@ -1873,6 +2606,61 @@
       settings.password = e.target.value;
       saveSettings();
     });
+    $('checkToggle').addEventListener('change', (e) => {
+      settings.checkBeforeHost = e.target.checked;
+      saveSettings();
+    });
+    $('upnpToggle').addEventListener('change', (e) => {
+      settings.upnpAuto = e.target.checked;
+      saveSettings();
+    });
+
+    $('checkAgain').addEventListener('click', runCheck);
+    $('checkCancel').addEventListener('click', closeCheck);
+    $('checkStart').addEventListener('click', () => {
+      closeCheck();
+      if (!st.hosting && !st.connected && !st.connecting) startHosting();
+    });
+    $('checkSkip').addEventListener('change', (e) => {
+      settings.checkBeforeHost = !e.target.checked;
+      saveSettings();
+    });
+    $('checkModal').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeCheck(); });
+
+    $('linkGo').addEventListener('click', goLink);
+    $('linkCancel').addEventListener('click', () => { st.linkTarget = null; $('linkModal').hidden = true; });
+    $('linkModal').addEventListener('keydown', (e) => { if (e.key === 'Escape') $('linkCancel').click(); });
+    api.onLink(askLink);
+
+    $('historyRefresh').addEventListener('click', pingHistory);
+    $('chanAddBtn').addEventListener('click', openChannelModal);
+    $('chanCancel').addEventListener('click', () => { $('chanModal').hidden = true; });
+    $('chanModal').addEventListener('keydown', (e) => { if (e.key === 'Escape') $('chanModal').hidden = true; });
+    $('chanForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = $('chanName').value.replace(/\s+/g, ' ').trim();
+      if (!name || !st.connected) return;
+      send({ t: 'channel-create', name });
+      $('chanModal').hidden = true;
+    });
+
+    $('volRange').addEventListener('input', (e) => {
+      const p = st.peers.get(st.volId);
+      if (p) setVolume(p, { v: Number(e.target.value) / 100, m: false });
+    });
+    $('volMute').addEventListener('click', () => {
+      const p = st.peers.get(st.volId);
+      if (p) { const v = volFor(p.nick); setVolume(p, { v: v.v, m: !v.m }); }
+    });
+    $('volReset').addEventListener('click', () => {
+      const p = st.peers.get(st.volId);
+      if (p) setVolume(p, { v: 1, m: false });
+    });
+    document.addEventListener('mousedown', (e) => {
+      if (st.volId && !e.target.closest('[data-sv="volPop"]') && !e.target.closest('.sv-peer_clickable')) closeVolume();
+    });
+    $('volPop').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeVolume(); });
+    api.onUpnpStatus(onUpnpStatus);
 
     navigator.mediaDevices.addEventListener('devicechange', refreshDevices);
 
@@ -1915,8 +2703,11 @@
     }
     checkUpdates(true);
     if (settings.ptt) api.setPtt(settings.ptt);
+    showFeed();
     renderAll();
+    pingHistory();
     setInterval(tickSpeaking, 100);
+    try { askLink(await api.pendingLink()); } catch (e) { /* ссылки нет */ }
   }
 
   init();
